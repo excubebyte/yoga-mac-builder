@@ -1,0 +1,227 @@
+name: Build Yoga X1E Mac Components (official scripts)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream Snapdragon-Hackintosh repository"
+        default: "sqlsec/Snapdragon-Hackintosh"
+      upstream_ref:
+        description: "Pinned commit SHA"
+        default: "287888cab4aa6b9285dd2ace34a462cb0f1e3ffe"
+      rust_nightly:
+        description: "Rust nightly toolchain"
+        default: "nightly-2026-09-05"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      COPYFILE_DISABLE: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      RUST_NIGHTLY: ${{ inputs.rust_nightly || 'nightly-2026-09-05' }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Preflight Xcode & SDK
+        id: env
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          sw_vers
+          xcodebuild -version
+          ARCH="$(uname -m)"
+          echo "Host arch: $ARCH"
+          test "$ARCH" = "arm64"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "SDK: $SDK ($SDK_VER)"
+          test -d "$SDK/System/Library/PrivateFrameworks/IOGPU.framework"
+          echo "sdk_path=$SDK" >> "$GITHUB_OUTPUT"
+          echo "sdk_version=$SDK_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned upstream Snapdragon-Hackintosh
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          rm -rf "$UPSTREAM"
+          git init -q "$UPSTREAM"
+          git -C "$UPSTREAM" remote add origin "https://github.com/${{ inputs.upstream_repo || 'sqlsec/Snapdragon-Hackintosh' }}.git"
+          git -C "$UPSTREAM" fetch --depth 1 origin "${{ inputs.upstream_ref }}"
+          git -C "$UPSTREAM" checkout -q FETCH_HEAD
+          RESOLVED="$(git -C "$UPSTREAM" rev-parse HEAD)"
+          echo "Resolved upstream: $RESOLVED"
+
+      - name: Install build tools and Rust nightly
+        run: |
+          set -euo pipefail
+          brew install meson ninja bison
+          if brew info llvm@22 >/dev/null 2>&1; then brew install llvm@22 || true; else brew install llvm; fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src
+          RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+          TD="$(find "$RUSTUP_HOME_DIR/toolchains" -maxdepth 1 -type d -name "${RUST_NIGHTLY}-*" | head -1)"
+          ln -sfn "$TD" "$RUSTUP_HOME_DIR/toolchains/nightly-aarch64-apple-darwin"
+          cargo +nightly --version
+          rustc +nightly --version
+
+      - name: Set up local ssh/scp shims for official scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/local-shims"
+          cat > "$HOME/local-shims/ssh" <<'EOF_SSH'
+          #!/usr/bin/env bash
+          set -e
+          while [[ $# -gt 0 && "$1" == -* ]]; do shift; done
+          host="$1"; shift
+          cmd="$*"
+          cd "$HOME"
+          eval "$cmd"
+          EOF_SSH
+          cat > "$HOME/local-shims/scp" <<'EOF_SCP'
+          #!/usr/bin/env bash
+          set -e
+          recursive=0
+          while [[ $# -gt 0 && "$1" == -* ]]; do
+            case "$1" in *r*) recursive=1 ;; esac
+            shift
+          done
+          args=("$@")
+          n=${#args[@]}
+          dst="${args[$((n-1))]}"
+          srcs=("${args[@]:0:$((n-1))}")
+          fixp() {
+            local p="$1"
+            case "$p" in *:*) p="${p#*:}" ;; esac
+            p="${p/#\~/$HOME}"
+            case "$p" in /*) echo "$p" ;; *) echo "$HOME/$p" ;; esac
+          }
+          out_dst="$(fixp "$dst")"
+          new_srcs=()
+          for s in "${srcs[@]}"; do new_srcs+=("$(fixp "$s")"); done
+          if [ $recursive -eq 1 ]; then cp -R "${new_srcs[@]}" "$out_dst"; else cp "${new_srcs[@]}" "$out_dst"; fi
+          EOF_SCP
+          chmod +x "$HOME/local-shims/ssh" "$HOME/local-shims/scp"
+          echo "$HOME/local-shims" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+
+      - name: Build NativeAdrenoMetalV2.bundle with official sdbh scripts
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          cd "$UPSTREAM"
+          export PATH="$HOME/local-shims:$HOME/.cargo/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          export MAC_HOST=local-builder
+          export RUST_OPT_LEVEL=3
+          export X1E_PHOTOS_XR=0
+          bash tools/stage4-native-metal/prepare-sources-on-mac.sh
+          bash tools/stage4-native-metal/build-bundle-on-mac.sh
+          BUNDLE="$UPSTREAM/build/stage4-native-metal/NativeAdrenoMetalV2.bundle"
+          test -x "$BUNDLE/Contents/MacOS/NativeAdrenoMetalV2"
+          file "$BUNDLE/Contents/MacOS/NativeAdrenoMetalV2"
+          codesign --verify --deep --strict --verbose=2 "$BUNDLE"
+
+      - name: "[2/4] Build X1EAudio.driver (universal arm64 + arm64e)"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          OUT="$RUNNER_TEMP/postboot/audio"
+          mkdir -p "$OUT/X1EAudio.driver/Contents/MacOS"
+          cp "$UPSTREAM/tools/stage1-kc/native-audio/hal/Info.plist" "$OUT/X1EAudio.driver/Contents/Info.plist"
+
+          xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64e -arch arm64 \
+            -mmacosx-version-min=14.0 \
+            -I"$UPSTREAM/tools/stage1-kc/native-audio" \
+            -framework CoreAudio -framework CoreFoundation -framework IOKit \
+            "$UPSTREAM/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c" \
+            -o "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio"
+
+          codesign --force --sign - --timestamp=none "$OUT/X1EAudio.driver"
+          codesign --verify --deep --strict --verbose=2 "$OUT/X1EAudio.driver"
+          lipo -info "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio" | grep -q "arm64"
+          lipo -info "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio" | grep -q "arm64e"
+          file "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio"
+
+      - name: "[3/4] Build x1e-vt-encoderd (universal arm64 + arm64e)"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          WORK="$RUNNER_TEMP/work-video"
+          OUT="$RUNNER_TEMP/postboot/video"
+          mkdir -p "$WORK" "$OUT"
+
+          COMMON_FLAGS=(
+            -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations
+            -I"$UPSTREAM/tools/stage1-kc/native-video"
+            -I"$UPSTREAM/tools/stage1-kc/native-video/daemon"
+            -framework Foundation -framework IOKit -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+          )
+          xcrun clang++ -arch arm64  "${COMMON_FLAGS[@]}" "$UPSTREAM/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm" -o "$WORK/x1e-vt-encoderd.arm64"
+          xcrun clang++ -arch arm64e "${COMMON_FLAGS[@]}" "$UPSTREAM/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm" -o "$WORK/x1e-vt-encoderd.arm64e"
+          lipo -create "$WORK/x1e-vt-encoderd.arm64" "$WORK/x1e-vt-encoderd.arm64e" -output "$OUT/x1e-vt-encoderd"
+
+          codesign --force --sign - "$OUT/x1e-vt-encoderd"
+          codesign --verify --strict --verbose=2 "$OUT/x1e-vt-encoderd"
+          lipo -info "$OUT/x1e-vt-encoderd" | grep -q "arm64"
+          lipo -info "$OUT/x1e-vt-encoderd" | grep -q "arm64e"
+          cp "$UPSTREAM/tools/stage1-kc/native-video/daemon/com.x1e.vt-encoderd.plist" "$OUT/"
+          chmod 0755 "$OUT/x1e-vt-encoderd"
+          chmod 0644 "$OUT/com.x1e.vt-encoderd.plist"
+          file "$OUT/x1e-vt-encoderd"
+
+      - name: "[4/4] Build x1e-dp0d (arm64) and collect display helpers"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          OUT="$RUNNER_TEMP/postboot/display"
+          mkdir -p "$OUT"
+
+          xcrun clang -O2 -Wall -Wextra -arch arm64 \
+            "$UPSTREAM/tools/stage1-kc/native-display/x1e-dp0d.c" \
+            -o "$OUT/x1e-dp0d"
+
+          codesign --force --sign - "$OUT/x1e-dp0d"
+          codesign --verify --strict --verbose=2 "$OUT/x1e-dp0d"
+          file "$OUT/x1e-dp0d" | grep -q "Mach-O 64-bit executable arm64"
+
+          cp "$UPSTREAM/tools/stage1-kc/native-display/x1e-display-ready.sh" "$OUT/"
+          cp "$UPSTREAM/tools/stage1-kc/native-display/org.x1e.dp0.plist" "$OUT/"
+          cp "$UPSTREAM/tools/stage1-kc/native-display/org.x1e.display-ready.plist" "$OUT/"
+          chmod 0755 "$OUT/x1e-dp0d" "$OUT/x1e-display-ready.sh"
+          chmod 0644 "$OUT/org.x1e.dp0.plist" "$OUT/org.x1e.display-ready.plist"
+
+      - name: Package artifacts
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          DIST="$RUNNER_TEMP/dist"
+          V2_DIR="$UPSTREAM/build/stage4-native-metal"
+          mkdir -p "$DIST"
+          cp scripts/install-postboot.sh "$RUNNER_TEMP/postboot/install-postboot.sh"
+          chmod 0755 "$RUNNER_TEMP/postboot/install-postboot.sh"
+          tar -C "$V2_DIR" -czf "$DIST/NativeAdrenoMetalV2.bundle.tar.gz" NativeAdrenoMetalV2.bundle
+          tar -C "$RUNNER_TEMP" -czf "$DIST/x1e-mac-postboot-components.tar.gz" postboot
+          (
+            cd "$DIST"
+            shasum -a 256 NativeAdrenoMetalV2.bundle.tar.gz x1e-mac-postboot-components.tar.gz > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: x1e-mac-official-${{ inputs.upstream_ref }}
+          path: ${{ runner.temp }}/dist/*
+          retention-days: 14
+          if-no-files-found: error
