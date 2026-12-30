@@ -1,0 +1,11 @@
+name: probe-xcode27
+on: [workflow_dispatch]
+jobs:
+  t:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - run: |
+          sw_vers
+          xcodebuild -version
+          ls -d /Applications/Xcode*.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/* || true
